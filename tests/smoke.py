@@ -256,6 +256,39 @@ def main():
     check("C cause is assertion", "assertion" in qtext, qtext[:400])
     check("stable A not quarantined", "S.A" not in qtext, qtext[:400])
 
+    # One invocation is one run, even if retries occur within and across shards.
+    write(os.path.join(flake_dir, "first.xml"),
+          '<testsuite><testcase classname="Web" name="login" time="0.25">'
+          '<failure message="timeout"/></testcase>'
+          '<testcase classname="Web" name="login"/>'
+          '<testcase classname="Web" name="login" time="1"><failure/></testcase>'
+          '<testcase classname="Api" name="login"/></testsuite>')
+    write(os.path.join(flake_dir, "second.xml"),
+          '<testsuite><testcase classname="Web" name="login" time="0.1">'
+          '<error message="reset"/></testcase>'
+          '<testcase classname="Web" name="login" time="0.25">'
+          '<failure message="aborted"/></testcase>'
+          '<testcase classname="Api" name="login"><skipped/></testcase></testsuite>')
+    pin_mtimes(flake_dir)
+    for a, b in [("first.xml", "second.xml"), ("second.xml", "first.xml")]:
+        p = run(tg, "flake", "--junit", a, "--junit", b,
+                "--history", "retry.jsonl", "--out", "retry.yml", cwd=flake_dir)
+        check("count distinct tests across retries",
+              p.returncode == 0 and "flake: 2 tests in run," in p.stdout, p.stdout + p.stderr)
+    history = os.path.join(flake_dir, "retry.jsonl")
+    with open(history, encoding="utf-8") as f:
+        results = [json.loads(line)["results"] for line in f]
+    expected = {"Web.login": {"s": "F", "t": 250, "m": "timeout"},
+                "Api.login": {"s": "S", "t": 0}}
+    check("one stable sample per test per run", results == [expected, expected], str(results))
+    write(os.path.join(flake_dir, "bad.xml"),
+          '<testsuite><testcase classname="Web" name="login" time="NaN"/></testsuite>')
+    p = run(tg, "flake", "--junit", "first.xml", "--junit", "bad.xml",
+            "--history", "retry.jsonl", "--out", "retry.yml", cwd=flake_dir)
+    with open(history, encoding="utf-8") as f:
+        check("invalid retry duration leaves history untouched",
+              p.returncode == 1 and len(f.readlines()) == 2, p.stdout + p.stderr)
+
     # --- 8. init + --force guard ---
     initproj = os.path.join(tmp, "initproj")
     os.makedirs(initproj)

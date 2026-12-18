@@ -1,6 +1,7 @@
 #include "cli/commands.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -596,10 +597,14 @@ int cmdFlake(const std::vector<std::string>& args) {
     std::string historyPath = optOnce(p, "history", ".trustgate/flake-history.jsonl");
     std::string outPath = optOnce(p, "out", "quarantine.yml");
 
-    // Merge shards of one run: worst status wins (F > S > P), carrying the
-    // winning outcome's failure evidence.
+    // One sample per test across retries and shards. Keep the worst status
+    // (F > S > P), preferring evidence and then the longer attempt on ties.
+    // Compare the message last so input order cannot change the diagnosis.
+    auto rank = [](const FlakeSample& sample) {
+        int severity = sample.status == 'F' ? 2 : sample.status == 'S' ? 1 : 0;
+        return std::make_tuple(severity, !sample.message.empty(), sample.timeMs, sample.message);
+    };
     std::map<std::string, FlakeSample> merged;
-    int total = 0;
     for (const std::string& jp : junitPaths) {
         JUnitReport rep;
         try {
@@ -609,21 +614,16 @@ int cmdFlake(const std::vector<std::string>& args) {
             return 1;
         }
         for (const TestCaseResult& tc : rep.cases) {
-            auto it = merged.find(tc.id);
-            if (it == merged.end()) {
-                FlakeSample s;
-                s.id = tc.id;
-                s.status = tc.status;
-                s.message = tc.failureText;
-                s.timeMs = tc.timeMs;
-                merged[tc.id] = s;
-            } else if (tc.status == 'F' || (tc.status == 'S' && it->second.status == 'P')) {
-                it->second.status = tc.status;
-                it->second.message = tc.failureText;
-                it->second.timeMs = tc.timeMs;
+            if (!std::isfinite(tc.timeMs) || tc.timeMs < 0) {
+                std::cerr << "invalid JUnit duration in '" << jp << "'\n";
+                return 1;
+            }
+            FlakeSample sample{tc.id, tc.status, tc.failureText, tc.timeMs};
+            auto [it, inserted] = merged.try_emplace(tc.id, sample);
+            if (!inserted && rank(sample) > rank(it->second)) {
+                it->second = sample;
             }
         }
-        total += static_cast<int>(rep.cases.size());
     }
     std::vector<FlakeSample> runResults;
     for (const auto& kv : merged) runResults.push_back(kv.second);
@@ -635,7 +635,7 @@ int cmdFlake(const std::vector<std::string>& args) {
     }
     ensureParentDir(outPath);
     writeQuarantineYaml(outPath, quarantined);
-    std::cout << "flake: " << total << " tests in run, " << quarantined.size()
+    std::cout << "flake: " << runResults.size() << " tests in run, " << quarantined.size()
               << " quarantined (-> " << outPath << ")\n";
     for (const QuarantineEntry& e : quarantined) {
         std::cout << "  ~ " << e.id << " rate=" << e.flakeRate << " runs=" << e.runs
